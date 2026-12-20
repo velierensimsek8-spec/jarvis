@@ -1,0 +1,303 @@
+name: JARVIS APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Proje dosyalarini yaz
+        run: |
+          mkdir -p app-src/src
+          cat > app-src/App.tsx <<'EOF_0'
+          import React, { useEffect, useState } from 'react';
+          import { View, Text, TouchableOpacity, StyleSheet, ScrollView, PermissionsAndroid } from 'react-native';
+          import JarvisCore from './src/JarvisCore';
+          import { ensureModel, ensureWhisper } from './src/modelSelector';
+          import { loadLLM, ask } from './src/llm';
+          import { loadWhisper, listen } from './src/stt';
+          import { speak } from './src/tts';
+          import { saveMsg, recent } from './src/memory';
+          import { runCommands } from './src/commands';
+
+          export default function App() {
+            const [status, setStatus] = useState('Başlatılıyor...');
+            const [listening, setListening] = useState(false);
+            const [reply, setReply] = useState('');
+            const [model, setModel] = useState('');
+
+            useEffect(() => { (async () => {
+              const m = await ensureModel(p => setStatus(`Model indiriliyor %${Math.round(p * 100)}`));
+              setModel(`${m.name} · ${m.ramGB.toFixed(1)} GB RAM`);
+              const wPath = await ensureWhisper(p => setStatus(`Ses modeli indiriliyor %${Math.round(p * 100)}`));
+              setStatus('Modeller yükleniyor...');
+              await loadLLM(m.path);
+              await loadWhisper(wPath);
+              setStatus('Hazır efendim.');
+            })().catch(e => setStatus('Hata: ' + (e?.message ?? String(e)))); }, []);
+
+            const handle = async (text: string) => {
+              if (!text) { setStatus('Hazır efendim.'); return; }
+              try {
+                saveMsg('user', text);
+                setStatus('Düşünüyorum...'); setReply('');
+                const answer = await ask(recent(), t => setReply(r => r + t));
+                const cmdResult = await runCommands(answer);
+                const final = cmdResult ?? answer;
+                saveMsg('assistant', final);
+                setReply(final); setStatus('Hazır efendim.');
+                speak(final);
+              } catch (e: any) { setStatus('Hata: ' + (e?.message ?? String(e))); }
+            };
+
+            const onMic = async () => {
+              try {
+                const g = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
+                if (g !== PermissionsAndroid.RESULTS.GRANTED) { setStatus('Mikrofon izni gerekli'); return; }
+                setListening(true); setStatus('Dinliyorum...');
+                await listen(t => { setListening(false); handle(t); });
+              } catch (e: any) { setListening(false); setStatus('Hata: ' + (e?.message ?? String(e))); }
+            };
+
+            return (
+              <View style={s.bg}>
+                <Text style={s.title}>J.A.R.V.I.S</Text>
+                <Text style={s.sub}>{model} · ÇEVRİMDIŞI</Text>
+                <JarvisCore active={listening} />
+                <Text style={s.status}>{status}</Text>
+                <ScrollView style={s.panel}><Text style={s.reply}>{reply}</Text></ScrollView>
+                <TouchableOpacity style={s.mic} onPress={onMic}><Text style={s.micT}>🎙</Text></TouchableOpacity>
+              </View>
+            );
+          }
+
+          const s = StyleSheet.create({
+            bg: { flex: 1, backgroundColor: '#020b14', alignItems: 'center', paddingTop: 70 },
+            title: { color: '#00e5ff', fontSize: 30, letterSpacing: 8, fontWeight: '700' },
+            sub: { color: '#4dd0e1', fontSize: 11, letterSpacing: 2, marginBottom: 10 },
+            status: { color: '#80deea', marginTop: 10 },
+            panel: { width: '90%', maxHeight: 180, marginTop: 15, borderWidth: 1, borderColor: '#00e5ff55',
+                     borderRadius: 14, padding: 12, backgroundColor: '#00e5ff0d' },
+            reply: { color: '#e0f7fa', fontSize: 15 },
+            mic: { position: 'absolute', bottom: 50, width: 76, height: 76, borderRadius: 38, borderWidth: 2,
+                   borderColor: '#00e5ff', alignItems: 'center', justifyContent: 'center' },
+            micT: { fontSize: 30 },
+          });
+          EOF_0
+          cat > app-src/patch-config.js <<'EOF_1'
+          const fs = require('fs');
+          const p = 'app/app.json';
+          const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+          j.expo.name = 'JARVIS';
+          j.expo.android = {
+            ...(j.expo.android || {}),
+            package: 'com.tony.jarvis',
+            permissions: ['android.permission.RECORD_AUDIO', 'com.android.alarm.permission.SET_ALARM'],
+          };
+          fs.writeFileSync(p, JSON.stringify(j, null, 2));
+          EOF_1
+          cat > app-src/src/modelSelector.ts <<'EOF_2'
+          import * as Device from 'expo-device';
+          import * as FileSystem from 'expo-file-system/legacy';
+
+          const HF = 'https://huggingface.co/Qwen';
+          const MODELS = [
+            { minRamGB: 7, name: 'qwen2.5-3b-q4',   url: `${HF}/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf` },
+            { minRamGB: 3, name: 'qwen2.5-1.5b-q4', url: `${HF}/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf` },
+            { minRamGB: 0, name: 'qwen2.5-0.5b-q4', url: `${HF}/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf` },
+          ];
+          const WHISPER_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin';
+
+          export async function pickModel() {
+            const ramGB = (Device.totalMemory ?? 0) / 1024 ** 3;
+            const freeGB = (await FileSystem.getFreeDiskStorageAsync()) / 1024 ** 3;
+            const model = MODELS.find(m => ramGB >= m.minRamGB)!;
+            return { ...model, ramGB, freeGB, path: `${FileSystem.documentDirectory}${model.name}.gguf` };
+          }
+
+          async function download(url: string, path: string, onProgress?: (p: number) => void) {
+            const info = await FileSystem.getInfoAsync(path);
+            if (info.exists) return;
+            const tmp = path + '.part';
+            const dl = FileSystem.createDownloadResumable(url, tmp, {}, d =>
+              onProgress?.(d.totalBytesWritten / d.totalBytesExpectedToWrite));
+            await dl.downloadAsync();
+            await FileSystem.moveAsync({ from: tmp, to: path }); // yarım indirme bozuk dosya bırakmasın
+          }
+
+          export async function ensureModel(onProgress?: (p: number) => void) {
+            const m = await pickModel();
+            const info = await FileSystem.getInfoAsync(m.path);
+            if (!info.exists && m.freeGB < 3) throw new Error('Depolama yetersiz');
+            await download(m.url, m.path, onProgress);
+            return m;
+          }
+
+          export async function ensureWhisper(onProgress?: (p: number) => void) {
+            const path = `${FileSystem.documentDirectory}ggml-base.bin`;
+            await download(WHISPER_URL, path, onProgress);
+            return path;
+          }
+          EOF_2
+          cat > app-src/src/llm.ts <<'EOF_3'
+          import { initLlama, LlamaContext } from 'llama.rn';
+
+          let ctx: LlamaContext | null = null;
+          const SYSTEM = `Sen JARVIS'sin. Türkçe, kısa ve net cevap ver.
+          Komut gerekiyorsa SADECE şu formatta yaz: [CMD:alarm|07:30] [CMD:note|metin] [CMD:open|whatsapp] [CMD:sysinfo]`;
+
+          export async function loadLLM(path: string) {
+            ctx = await initLlama({ model: path, n_ctx: 1024, n_threads: 4, n_gpu_layers: 0 });
+          }
+
+          export async function ask(history: { role: string; content: string }[], onToken?: (t: string) => void) {
+            if (!ctx) throw new Error('Model yüklenmedi');
+            const res = await ctx.completion(
+              { messages: [{ role: 'system', content: SYSTEM }, ...history], n_predict: 200, temperature: 0.7 },
+              d => onToken?.(d.token),
+            );
+            return res.text.trim();
+          }
+          EOF_3
+          cat > app-src/src/stt.ts <<'EOF_4'
+          import { initWhisper, WhisperContext } from 'whisper.rn';
+
+          let w: WhisperContext | null = null;
+
+          export async function loadWhisper(path: string) {
+            w = await initWhisper({ filePath: path });
+          }
+
+          export async function listen(onText: (t: string) => void) {
+            if (!w) throw new Error('Whisper yok');
+            const { stop, subscribe } = await w.transcribeRealtime({ language: 'tr', realtimeAudioSec: 10 });
+            subscribe((e: any) => { if (!e.isCapturing) onText(e.data?.result?.trim() ?? ''); });
+            return stop;
+          }
+          EOF_4
+          cat > app-src/src/tts.ts <<'EOF_5'
+          import * as Speech from 'expo-speech';
+
+          export const speak = (text: string, onDone?: () => void) =>
+            Speech.speak(text.replace(/\[CMD:[^\]]+\]/g, ''), { language: 'tr-TR', pitch: 0.9, rate: 1.0, onDone });
+          EOF_5
+          cat > app-src/src/memory.ts <<'EOF_6'
+          import * as SQLite from 'expo-sqlite';
+
+          const db = SQLite.openDatabaseSync('jarvis.db');
+          db.execSync(`
+            CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, role TEXT, content TEXT, ts INTEGER);
+            CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT, ts INTEGER);
+          `);
+
+          export const saveMsg = (role: string, content: string) =>
+            db.runSync('INSERT INTO messages (role, content, ts) VALUES (?, ?, ?)', role, content, Date.now());
+
+          export const recent = (n = 8) =>
+            (db.getAllSync<{ role: string; content: string }>(
+              'SELECT role, content FROM messages ORDER BY id DESC LIMIT ?', n)).reverse();
+
+          export const addNote = (t: string) =>
+            db.runSync('INSERT INTO notes (text, ts) VALUES (?, ?)', t, Date.now());
+          EOF_6
+          cat > app-src/src/commands.ts <<'EOF_7'
+          import * as IntentLauncher from 'expo-intent-launcher';
+          import * as Battery from 'expo-battery';
+          import * as Device from 'expo-device';
+          import { Linking } from 'react-native';
+          import { addNote } from './memory';
+
+          const APPS: Record<string, string> = { whatsapp: 'whatsapp://', youtube: 'vnd.youtube://', instagram: 'instagram://' };
+
+          export async function runCommands(text: string): Promise<string | null> {
+            const m = text.match(/\[CMD:(\w+)\|?([^\]]*)\]/);
+            if (!m) return null;
+            const [, cmd, arg] = m;
+
+            switch (cmd) {
+              case 'alarm': {
+                const [h, min] = arg.split(':').map(Number);
+                await IntentLauncher.startActivityAsync('android.intent.action.SET_ALARM', {
+                  extra: { 'android.intent.extra.alarm.HOUR': h, 'android.intent.extra.alarm.MINUTES': min },
+                });
+                return `Alarm ${arg} için kuruldu.`;
+              }
+              case 'note':  addNote(arg); return 'Not kaydedildi.';
+              case 'open':  await Linking.openURL(APPS[arg.toLowerCase()] ?? arg); return `${arg} açılıyor.`;
+              case 'sysinfo': {
+                const bat = Math.round((await Battery.getBatteryLevelAsync()) * 100);
+                const ram = ((Device.totalMemory ?? 0) / 1024 ** 3).toFixed(1);
+                return `Pil yüzde ${bat}, toplam RAM ${ram} GB, cihaz ${Device.modelName}.`;
+              }
+            }
+            return null;
+          }
+          EOF_7
+          cat > app-src/src/JarvisCore.tsx <<'EOF_8'
+          import React, { useEffect } from 'react';
+          import { View, StyleSheet } from 'react-native';
+          import Animated, { useSharedValue, useAnimatedStyle, withRepeat, withTiming, withSpring, Easing } from 'react-native-reanimated';
+
+          export default function JarvisCore({ active }: { active: boolean }) {
+            const rot = useSharedValue(0);
+            const pulse = useSharedValue(1);
+
+            useEffect(() => {
+              rot.value = withRepeat(withTiming(360, { duration: 8000, easing: Easing.linear }), -1);
+            }, []);
+            useEffect(() => {
+              pulse.value = active ? withRepeat(withTiming(1.15, { duration: 500 }), -1, true) : withSpring(1);
+            }, [active]);
+
+            const ring1 = useAnimatedStyle(() => ({ transform: [{ rotate: `${rot.value}deg` }] }));
+            const ring2 = useAnimatedStyle(() => ({ transform: [{ rotate: `${-rot.value * 1.5}deg` }] }));
+            const core = useAnimatedStyle(() => ({ transform: [{ scale: pulse.value }] }));
+
+            return (
+              <View style={s.wrap}>
+                <Animated.View style={[s.ring, { width: 260, height: 260, borderStyle: 'dashed' }, ring1]} />
+                <Animated.View style={[s.ring, { width: 200, height: 200 }, ring2]} />
+                <Animated.View style={[s.core, core]} />
+              </View>
+            );
+          }
+
+          const s = StyleSheet.create({
+            wrap: { alignItems: 'center', justifyContent: 'center', height: 300 },
+            ring: { position: 'absolute', borderRadius: 999, borderWidth: 2, borderColor: '#00e5ff',
+                    shadowColor: '#00e5ff', shadowRadius: 20, shadowOpacity: 1 },
+            core: { width: 110, height: 110, borderRadius: 55, backgroundColor: '#00bcd4',
+                    shadowColor: '#00e5ff', shadowRadius: 40, shadowOpacity: 1, elevation: 20 },
+          });
+          EOF_8
+      - name: Expo projesini olustur
+        run: |
+          npx --yes create-expo-app@latest app --template blank-typescript@sdk-54 --yes
+          cp -r app-src/src app/src
+          cp app-src/App.tsx app/App.tsx
+          node app-src/patch-config.js
+      - name: Paketleri kur
+        working-directory: app
+        run: |
+          npx expo install expo-sqlite expo-speech expo-file-system expo-device expo-battery expo-intent-launcher react-native-reanimated react-native-worklets
+          npm i llama.rn whisper.rn
+      - name: Android projesini uret
+        working-directory: app
+        run: npx expo prebuild --platform android --no-install
+      - name: APK derle
+        working-directory: app/android
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-apk
+          path: app/android/app/build/outputs/apk/release/*.apk
+          
