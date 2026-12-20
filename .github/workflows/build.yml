@@ -20,7 +20,7 @@ jobs:
           mkdir -p app-src/src
           cat > app-src/App.tsx <<'EOF_0'
           import React, { useEffect, useState } from 'react';
-          import { View, Text, TouchableOpacity, StyleSheet, ScrollView, PermissionsAndroid } from 'react-native';
+          import { View, Text, TextInput, TouchableOpacity, StyleSheet, ScrollView, PermissionsAndroid } from 'react-native';
           import JarvisCore from './src/JarvisCore';
           import { ensureModel, ensureWhisper } from './src/modelSelector';
           import { loadLLM, ask } from './src/llm';
@@ -29,24 +29,48 @@ jobs:
           import { saveMsg, recent } from './src/memory';
           import { runCommands } from './src/commands';
 
+          const errText = (e: any) => String(e?.message ?? e).slice(0, 160);
+
           export default function App() {
             const [status, setStatus] = useState('Başlatılıyor...');
             const [listening, setListening] = useState(false);
             const [reply, setReply] = useState('');
             const [model, setModel] = useState('');
+            const [llmReady, setLlmReady] = useState(false);
+            const [voiceReady, setVoiceReady] = useState(false);
+            const [input, setInput] = useState('');
+            const [log, setLog] = useState('');
 
             useEffect(() => { (async () => {
-              const m = await ensureModel(p => setStatus(`Model indiriliyor %${Math.round(p * 100)}`));
-              setModel(`${m.name} · ${m.ramGB.toFixed(1)} GB RAM`);
-              const wPath = await ensureWhisper(p => setStatus(`Ses modeli indiriliyor %${Math.round(p * 100)}`));
-              setStatus('Modeller yükleniyor...');
-              await loadLLM(m.path);
-              await loadWhisper(wPath);
-              setStatus('Hazır efendim.');
-            })().catch(e => setStatus('Hata: ' + (e?.message ?? String(e)))); }, []);
+              let step = 'model indirme';
+              const notes: string[] = [];
+              try {
+                const m = await ensureModel(p => setStatus(`Model indiriliyor %${Math.round(p * 100)}`));
+                setModel(`${m.name} · ${m.ramGB.toFixed(1)} GB RAM`);
+                step = 'dil modelini yükleme';
+                setStatus('Dil modeli yükleniyor...');
+                await loadLLM(m.path);
+                setLlmReady(true);
+                setStatus('Dil modeli hazır. Ses modeli hazırlanıyor...');
+
+                step = 'ses modeli indirme';
+                const wPath = await ensureWhisper(p => setStatus(`Ses modeli indiriliyor %${Math.round(p * 100)}`));
+                step = 'ses modelini yükleme';
+                setStatus('Ses modeli yükleniyor...');
+                await loadWhisper(wPath);
+                setVoiceReady(true);
+                setStatus('Hazır efendim.');
+              } catch (e: any) {
+                notes.push(`[${step}] ${errText(e)}`);
+                setLog(notes.join('\n'));
+                setStatus(llmReady || step.includes('ses')
+                  ? 'Ses tanıma çalışmadı, yazarak konuşabilirsin.'
+                  : 'Hata: ' + step);
+              }
+            })(); }, []);
 
             const handle = async (text: string) => {
-              if (!text) { setStatus('Hazır efendim.'); return; }
+              if (!text) return;
               try {
                 saveMsg('user', text);
                 setStatus('Düşünüyorum...'); setReply('');
@@ -56,16 +80,19 @@ jobs:
                 saveMsg('assistant', final);
                 setReply(final); setStatus('Hazır efendim.');
                 speak(final);
-              } catch (e: any) { setStatus('Hata: ' + (e?.message ?? String(e))); }
+              } catch (e: any) { setStatus('Hata (cevap): ' + errText(e)); }
             };
 
+            const send = () => { const t = input.trim(); setInput(''); handle(t); };
+
             const onMic = async () => {
+              if (!voiceReady) { setStatus('Ses modeli hazır değil, yazarak konuş.'); return; }
               try {
                 const g = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
                 if (g !== PermissionsAndroid.RESULTS.GRANTED) { setStatus('Mikrofon izni gerekli'); return; }
                 setListening(true); setStatus('Dinliyorum...');
                 await listen(t => { setListening(false); handle(t); });
-              } catch (e: any) { setListening(false); setStatus('Hata: ' + (e?.message ?? String(e))); }
+              } catch (e: any) { setListening(false); setStatus('Hata (mikrofon): ' + errText(e)); }
             };
 
             return (
@@ -74,23 +101,38 @@ jobs:
                 <Text style={s.sub}>{model} · ÇEVRİMDIŞI</Text>
                 <JarvisCore active={listening} />
                 <Text style={s.status}>{status}</Text>
+                {log ? <Text style={s.log}>{log}</Text> : null}
                 <ScrollView style={s.panel}><Text style={s.reply}>{reply}</Text></ScrollView>
+                {llmReady ? (
+                  <View style={s.row}>
+                    <TextInput style={s.input} value={input} onChangeText={setInput} onSubmitEditing={send}
+                      placeholder="Yaz..." placeholderTextColor="#4dd0e1aa" />
+                    <TouchableOpacity style={s.send} onPress={send}><Text style={s.sendT}>➤</Text></TouchableOpacity>
+                  </View>
+                ) : null}
                 <TouchableOpacity style={s.mic} onPress={onMic}><Text style={s.micT}>🎙</Text></TouchableOpacity>
               </View>
             );
           }
 
           const s = StyleSheet.create({
-            bg: { flex: 1, backgroundColor: '#020b14', alignItems: 'center', paddingTop: 70 },
+            bg: { flex: 1, backgroundColor: '#020b14', alignItems: 'center', paddingTop: 50 },
             title: { color: '#00e5ff', fontSize: 30, letterSpacing: 8, fontWeight: '700' },
-            sub: { color: '#4dd0e1', fontSize: 11, letterSpacing: 2, marginBottom: 10 },
-            status: { color: '#80deea', marginTop: 10 },
-            panel: { width: '90%', maxHeight: 180, marginTop: 15, borderWidth: 1, borderColor: '#00e5ff55',
+            sub: { color: '#4dd0e1', fontSize: 11, letterSpacing: 2, marginBottom: 6 },
+            status: { color: '#80deea', marginTop: 6, textAlign: 'center', paddingHorizontal: 16 },
+            log: { color: '#ffab91', fontSize: 12, marginTop: 6, paddingHorizontal: 16, textAlign: 'center' },
+            panel: { width: '90%', maxHeight: 130, marginTop: 10, borderWidth: 1, borderColor: '#00e5ff55',
                      borderRadius: 14, padding: 12, backgroundColor: '#00e5ff0d' },
             reply: { color: '#e0f7fa', fontSize: 15 },
-            mic: { position: 'absolute', bottom: 50, width: 76, height: 76, borderRadius: 38, borderWidth: 2,
+            row: { flexDirection: 'row', width: '90%', marginTop: 10, alignItems: 'center' },
+            input: { flex: 1, color: '#e0f7fa', borderWidth: 1, borderColor: '#00e5ff55', borderRadius: 12,
+                     paddingHorizontal: 12, paddingVertical: 8, backgroundColor: '#00e5ff0d' },
+            send: { marginLeft: 8, width: 44, height: 44, borderRadius: 22, borderWidth: 1, borderColor: '#00e5ff',
+                    alignItems: 'center', justifyContent: 'center' },
+            sendT: { color: '#00e5ff', fontSize: 18 },
+            mic: { position: 'absolute', bottom: 30, width: 70, height: 70, borderRadius: 35, borderWidth: 2,
                    borderColor: '#00e5ff', alignItems: 'center', justifyContent: 'center' },
-            micT: { fontSize: 30 },
+            micT: { fontSize: 28 },
           });
           EOF_0
           cat > app-src/patch-config.js <<'EOF_1'
